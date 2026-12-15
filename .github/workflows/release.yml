@@ -1,0 +1,80 @@
+name: Release MiXplorer
+
+on:
+  schedule:
+    # 10:00 IST (Asia/Calcutta) is 04:30 UTC. GitHub schedules are UTC.
+    - cron: "30 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mixplorer-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.repository == 'driftywinds/mixplorer-releases' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install gdown
+        run: python -m pip install --disable-pip-version-check "gdown==6.5.2"
+
+      - name: Find latest published release
+        id: latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)"
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "Latest published release: ${tag}"
+
+      - name: Check manifest and download a newer APK
+        id: mixplorer
+        env:
+          LATEST_RELEASE_TAG: ${{ steps.latest.outputs.tag }}
+          MIXPLORER_URL: https://mixplorer.com/latest?h=19504039
+        run: python .github/scripts/mixplorer_release.py
+
+      - name: Check for an existing release with the target tag
+        id: duplicate
+        if: steps.mixplorer.outputs.update == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.mixplorer.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists; skipping publication."
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Publish release
+        if: steps.mixplorer.outputs.update == 'true' && steps.duplicate.outputs.exists != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.mixplorer.outputs.tag }}
+          ASSET_PATH: ${{ steps.mixplorer.outputs.asset_path }}
+        run: |
+          set -euo pipefail
+          test -f "$ASSET_PATH"
+          gh release create "$TAG" "$ASSET_PATH" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target main \
+            --title "$TAG" \
+            --notes "" \
+            --latest

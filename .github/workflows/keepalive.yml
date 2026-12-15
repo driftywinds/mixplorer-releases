@@ -1,0 +1,44 @@
+name: Keepalive
+
+on:
+  schedule:
+    # 10:15 IST. GitHub schedules are UTC.
+    - cron: "45 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mixplorer-keepalive
+  cancel-in-progress: false
+
+jobs:
+  keepalive:
+    if: github.repository == 'driftywinds/mixplorer-releases' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: Push a keepalive commit if the repository is idle
+        run: |
+          set -euo pipefail
+          last_commit_epoch="$(git log -1 --format=%ct)"
+          current_epoch="$(date +%s)"
+          age_seconds="$((current_epoch - last_commit_epoch))"
+          threshold_seconds="$((30 * 24 * 60 * 60))"
+
+          if [ "$age_seconds" -lt "$threshold_seconds" ]; then
+            echo "Latest commit is ${age_seconds}s old; no keepalive commit needed."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit --allow-empty -m "keepalive"
+          git push origin HEAD:main
