@@ -13,15 +13,17 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import shutil
 import sys
 import tempfile
 import time
 import urllib.parse
 import urllib.request
 import uuid
+import zlib
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, TypeVar
+from typing import Callable, TypeVar
 
 
 MANIFEST_URL = "https://mixplorer.com/latest?h=19504039"
@@ -54,7 +56,6 @@ class ReleaseCheckError(RuntimeError):
 class Manifest:
     version: str
     build: int
-    drive_url: str | None
     filename: str | None
     checksums: dict[str, str]
 
@@ -64,7 +65,7 @@ def with_retries(label: str, operation: Callable[[], T]) -> T:
     for attempt in range(1, MAX_ATTEMPTS + 1):
         try:
             return operation()
-        except Exception as exc:  # gdown raises several exception types
+        except Exception as exc:
             if attempt == MAX_ATTEMPTS:
                 raise ReleaseCheckError(
                     f"{label} failed after {MAX_ATTEMPTS} attempts: {exc}"
@@ -112,13 +113,11 @@ def parse_manifest(text: str) -> Manifest:
             "Could not find version/build in the MiXplorer manifest"
         )
 
-    drive_match = re.search(r'"drive"\s*:\s*"([^"]+)"', head)
     filename_match = re.search(r'"filename"\s*:\s*"([^"]+)"', head)
 
     return Manifest(
         version=version_match.group(1),
         build=int(build_match.group(1)),
-        drive_url=drive_match.group(1) if drive_match else None,
         filename=filename_match.group(1) if filename_match else None,
         checksums=_extract_checksums(head),
     )
@@ -152,18 +151,6 @@ def validate_tag(tag: str) -> None:
         raise ReleaseCheckError(f"Refusing to use unsafe release tag {tag!r}")
     if ".." in tag or tag.endswith(".") or tag.endswith(".lock") or "@{" in tag:
         raise ReleaseCheckError(f"Refusing to use unsafe release tag {tag!r}")
-
-
-def validate_drive_url(url: str) -> None:
-    parsed = urllib.parse.urlparse(url)
-    if (
-        parsed.scheme != "https"
-        or parsed.netloc.lower() not in {"drive.google.com", "www.drive.google.com"}
-        or "/drive/folders/" not in parsed.path
-    ):
-        raise ReleaseCheckError(
-            f"Manifest drive field is not a Google Drive folder URL: {url!r}"
-        )
 
 
 def validate_filename(filename: str) -> None:
@@ -223,54 +210,11 @@ def prepare_checksums(raw_checksums: dict[str, str]) -> dict[str, str]:
     return checksums
 
 
-def _import_gdown() -> Any:
-    try:
-        import gdown  # type: ignore[import-not-found]
-    except ImportError as exc:
-        raise ReleaseCheckError(
-            "gdown is not installed; install it before running this script"
-        ) from exc
-    return gdown
-
-
-def find_drive_file(drive_url: str, filename: str) -> Any:
-    """Recursively list the manifest's Drive folder and find the exact filename."""
-    gdown = _import_gdown()
-
-    def list_folder() -> Any:
-        return gdown.download_folder(
-            url=drive_url,
-            skip_download=True,
-            quiet=True,
-            use_cookies=False,
-            timeout=(30, 60),
-        )
-
-    entries = with_retries("List MiXplorer Google Drive folder", list_folder)
-    matches = [
-        entry
-        for entry in entries
-        if getattr(entry, "path", None) is not None
-        and os.path.basename(str(entry.path)) == filename
-    ]
-    if not matches:
-        raise ReleaseCheckError(
-            f"Could not find {filename!r} anywhere in the MiXplorer Drive folder"
-        )
-    if len(matches) > 1:
-        paths = ", ".join(str(entry.path) for entry in matches)
-        raise ReleaseCheckError(
-            f"Found multiple Drive files named {filename!r}: {paths}"
-        )
-    return matches[0]
-
-
-def _remove_partial_files(workdir: Path, filename: str) -> None:
-    if (workdir / filename).exists():
-        (workdir / filename).unlink()
-    for entry in workdir.iterdir():
-        if entry.name.startswith(filename) and entry.name.endswith(".part"):
-            entry.unlink()
+def apk_url(filename: str) -> str:
+    """Build the universal download link the same way as mixplorer.com/js/main.js."""
+    crc = zlib.crc32((filename + ".MiXplorer").encode("utf-8"))
+    query = urllib.parse.urlencode({"n": filename, "h": f"{crc:x}"})
+    return f"https://mixplorer.com/latest/download.php?{query}"
 
 
 def verify_checksums(path: Path, checksums: dict[str, str]) -> None:
@@ -292,26 +236,20 @@ def verify_checksums(path: Path, checksums: dict[str, str]) -> None:
         )
 
 
-def download_and_verify(
-    drive_file: Any, filename: str, checksums: dict[str, str]
-) -> Path:
+def download_and_verify(filename: str, checksums: dict[str, str]) -> Path:
     """Download the exact APK, retrying network and checksum failures."""
-    gdown = _import_gdown()
+    request = urllib.request.Request(apk_url(filename), headers={"User-Agent": USER_AGENT})
     base_dir = Path(os.environ.get("RUNNER_TEMP") or tempfile.gettempdir())
     workdir = base_dir / f"mixplorer-{uuid.uuid4().hex}"
     workdir.mkdir()
     destination = workdir / filename
 
     def operation() -> None:
-        _remove_partial_files(workdir, filename)
-        gdown.download(
-            id=drive_file.id,
-            output=str(destination),
-            quiet=True,
-            use_cookies=False,
-            timeout=(30, 120),
-            retries=0,
-        )
+        with urllib.request.urlopen(request, timeout=120) as response:
+            if response.status != 200:
+                raise ReleaseCheckError(f"APK download returned HTTP {response.status}")
+            with destination.open("wb") as output:
+                shutil.copyfileobj(response, output)
         if not destination.is_file() or destination.stat().st_size == 0:
             raise ReleaseCheckError(
                 f"Downloaded APK is missing or empty: {destination}"
@@ -321,7 +259,8 @@ def download_and_verify(
     try:
         with_retries(f"Download {filename} and verify checksums", operation)
     except ReleaseCheckError:
-        _remove_partial_files(workdir, filename)
+        destination.unlink(missing_ok=True)
+        workdir.rmdir()
         raise
 
     return destination
@@ -378,11 +317,6 @@ def main() -> int:
 
         # Everything below is required only when publishing a new release.
         validate_tag(target_tag)
-        if manifest.drive_url is None:
-            raise ReleaseCheckError(
-                "MiXplorer manifest does not contain a drive folder URL"
-            )
-        validate_drive_url(manifest.drive_url)
         if manifest.filename is None:
             raise ReleaseCheckError(
                 "MiXplorer manifest does not contain a filename"
@@ -390,12 +324,7 @@ def main() -> int:
         validate_filename(manifest.filename)
         checksums = prepare_checksums(manifest.checksums)
 
-        drive_file = find_drive_file(manifest.drive_url, manifest.filename)
-        print(f"Found {manifest.filename!r} in the Drive folder")
-
-        asset_path = download_and_verify(
-            drive_file, manifest.filename, checksums
-        )
+        asset_path = download_and_verify(manifest.filename, checksums)
         print(
             f"Downloaded and verified {manifest.filename} using "
             + ", ".join(sorted(checksums))

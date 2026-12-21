@@ -28,9 +28,6 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install gdown
-        run: python -m pip install --disable-pip-version-check "gdown==6.5.2"
-
       - name: Find latest published release
         id: latest
         env:
